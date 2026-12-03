@@ -32,13 +32,15 @@
         "php": "^8.5",
         "ext-pdo": "*",
         "symfony/ai-platform": "^1.0@beta",
-        "symfony/ai-store": "^1.0@beta",
-        "ext-pdo_duckdb": "*"
+        "symfony/ai-store": "^1.0@beta"
     },
     "require-dev": {
         "phpstan/phpstan": "^2.1",
         "phpstan/phpstan-phpunit": "^2.0",
         "phpunit/phpunit": "^11.5.53"
+    },
+    "suggest": {
+        "ext-pdo_duckdb": "Required at runtime: the store needs a native PDO DuckDB connection."
     },
     "minimum-stability": "stable",
     "autoload": {
