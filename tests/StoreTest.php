@@ -205,6 +205,39 @@ final class StoreTest extends TestCase
         }
     }
 
+    public function testReplacesExistingRowsAndRepeatedIdsInOneBatch(): void
+    {
+        $store = $this->createStore();
+        $store->add(new VectorDocument('a', new Vector([1.0, 0.0]), new Metadata(['v' => 1])));
+        $store->add([
+            new VectorDocument('a', new Vector([0.0, 1.0]), new Metadata(['v' => 2])),
+            new VectorDocument('a', new Vector([0.6, 0.8]), new Metadata(['v' => 3])),
+        ]);
+        $this->assertSame(1, $store->count());
+        $only = iterator_to_array($store->query(new VectorQuery(new Vector([0.6, 0.8]))), false)[0];
+        $this->assertSame(3, $only->getMetadata()['v']);
+        $this->assertEqualsWithDelta([0.6, 0.8], $only->getVector()->getData(), 1e-9);
+    }
+
+    public function testFloatElementsAndQueriesAgainstAnExistingDoubleTable(): void
+    {
+        $pdo = new \PDO('duckdb::memory:');
+        $float = new Store($pdo, 'float_vectors', 2, 'FLOAT');
+        $float->setup();
+        $float->add(new VectorDocument('a', new Vector([0.6, 0.8]), new Metadata()));
+        $this->assertSame('FLOAT[2]', $pdo->query("SELECT data_type FROM information_schema.columns WHERE table_name = 'float_vectors' AND column_name = 'embedding'")->fetchColumn());
+        $this->assertSame(['a'], array_map(static fn (VectorDocument $d): string => $d->getId(), iterator_to_array($float->query(new VectorQuery(new Vector([0.6, 0.8]))), false)));
+
+        // A FLOAT-configured store still reads and writes a table created as DOUBLE.
+        (new Store($pdo, 'double_vectors', 2))->setup();
+        $mixed = new Store($pdo, 'double_vectors', 2, 'FLOAT');
+        $mixed->add(new VectorDocument('b', new Vector([1.0, 0.0]), new Metadata()));
+        $this->assertSame(['b'], array_map(static fn (VectorDocument $d): string => $d->getId(), iterator_to_array($mixed->query(new VectorQuery(new Vector([1.0, 0.0]))), false)));
+
+        $this->expectException(InvalidArgumentException::class);
+        new Store($pdo, 'bad', 2, 'HALF');
+    }
+
     private function createStore(): Store
     {
         $store = new Store(new \PDO('duckdb::memory:'), 'documents', 2);

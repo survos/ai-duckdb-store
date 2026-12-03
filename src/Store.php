@@ -36,7 +36,13 @@ final class Store implements ManagedStoreInterface, StoreInterface
         private readonly \PDO $connection,
         string $tableName,
         private readonly int $dimensions,
+        // FLOAT halves storage at the float32 precision embedding models return. Existing tables
+        // keep the type they were created with; casts between FLOAT[n] and DOUBLE[n] are implicit.
+        private readonly string $elementType = 'DOUBLE',
     ) {
+        if (!\in_array($elementType, ['DOUBLE', 'FLOAT'], true)) {
+            throw new InvalidArgumentException('The element type must be DOUBLE or FLOAT.');
+        }
         if ('duckdb' !== $connection->getAttribute(\PDO::ATTR_DRIVER_NAME)) {
             throw new InvalidArgumentException('A native PDO DuckDB connection is required.');
         }
@@ -53,7 +59,7 @@ final class Store implements ManagedStoreInterface, StoreInterface
     public function setup(array $options = []): void
     {
         $this->validateOptions($options, []);
-        $this->connection->exec(\sprintf('CREATE TABLE IF NOT EXISTS %s (id VARCHAR PRIMARY KEY, embedding DOUBLE[%d] NOT NULL, metadata JSON NOT NULL)', $this->table, $this->dimensions));
+        $this->connection->exec(\sprintf('CREATE TABLE IF NOT EXISTS %s (id VARCHAR PRIMARY KEY, embedding %s[%d] NOT NULL, metadata JSON NOT NULL)', $this->table, $this->elementType, $this->dimensions));
     }
 
     public function drop(array $options = []): void
@@ -76,9 +82,11 @@ final class Store implements ManagedStoreInterface, StoreInterface
             return;
         }
 
+        // Keyed by id: a repeated id in one batch replaces the earlier row, as an upsert would.
         $rows = [];
         foreach ($documents as $document) {
-            $rows[] = [(string) $document->getId(), $this->encodeVector($document->getVector()), json_encode((object) $document->getMetadata()->getArrayCopy(), \JSON_THROW_ON_ERROR)];
+            $id = (string) $document->getId();
+            $rows[$id] = [$id, $this->encodeVector($document->getVector()), json_encode((object) $document->getMetadata()->getArrayCopy(), \JSON_THROW_ON_ERROR)];
         }
 
         $ownsTransaction = !$this->connection->inTransaction();
@@ -86,7 +94,14 @@ final class Store implements ManagedStoreInterface, StoreInterface
             $this->connection->beginTransaction();
         }
         try {
-            $statement = $this->connection->prepare(\sprintf('INSERT INTO %s (id, embedding, metadata) VALUES (?, CAST(? AS DOUBLE[%d]), CAST(? AS JSON)) ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding, metadata = EXCLUDED.metadata', $this->table, $this->dimensions));
+            // Replace as delete + plain insert. DuckDB's ON CONFLICT DO UPDATE allocates chunk-sized
+            // buffers for wide fixed-size arrays (~8 MB per row at 3,072 dimensions), so an upsert
+            // batch exhausted a 512 MB memory limit within 64 rows; this path stays flat.
+            foreach (array_chunk(array_keys($rows), 500) as $ids) {
+                $this->connection->prepare(\sprintf('DELETE FROM %s WHERE id IN (%s)', $this->table, implode(',', array_fill(0, \count($ids), '?'))))
+                    ->execute(array_map('strval', $ids));
+            }
+            $statement = $this->connection->prepare(\sprintf('INSERT INTO %s (id, embedding, metadata) VALUES (?, CAST(? AS %s[%d]), CAST(? AS JSON))', $this->table, $this->elementType, $this->dimensions));
             foreach ($rows as $row) {
                 $statement->execute($row);
             }
@@ -154,7 +169,7 @@ final class Store implements ManagedStoreInterface, StoreInterface
             $params[] = json_encode($value, \JSON_THROW_ON_ERROR);
         }
 
-        $statement = $this->connection->prepare(\sprintf('SELECT id, CAST(to_json(embedding) AS VARCHAR) AS embedding, CAST(metadata AS VARCHAR) AS metadata, array_cosine_distance(embedding, CAST(? AS DOUBLE[%d])) AS score FROM %s %s ORDER BY score ASC, id ASC LIMIT %d', $this->dimensions, $this->table, [] === $where ? '' : 'WHERE '.implode(' AND ', $where), $limit));
+        $statement = $this->connection->prepare(\sprintf('SELECT id, CAST(to_json(embedding) AS VARCHAR) AS embedding, CAST(metadata AS VARCHAR) AS metadata, array_cosine_distance(embedding, CAST(? AS %s[%d])) AS score FROM %s %s ORDER BY score ASC, id ASC LIMIT %d', $this->elementType, $this->dimensions, $this->table, [] === $where ? '' : 'WHERE '.implode(' AND ', $where), $limit));
         $statement->execute($params);
 
         try {
